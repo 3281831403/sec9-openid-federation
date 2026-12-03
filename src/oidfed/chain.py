@@ -34,7 +34,7 @@ def signature_limits(profile=DEFAULT_PROFILE):
     """Return the caps that a chain reviewed under this profile must obey."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_depth": entry["max_depth"],
@@ -64,10 +64,10 @@ def decode_statement(token):
     if not 1 <= len(text) <= MAX_TOKEN:
         raise ValueError(ERROR)
     parts = text.split(".")
-    if len(parts) < 3:
+    if len(parts) != 3:
         raise ValueError(ERROR)
     header_text, claims_text, signature_text = (
-        _b64_text(part) for part in (parts[0], parts[1], parts[-1])
+        _b64_text(part) for part in (parts[0], parts[1], parts[2])
     )
     try:
         header = json.loads(_b64_decode(header_text))
@@ -83,6 +83,8 @@ def decode_statement(token):
     issued = claims.get("iat")
     expires = claims.get("exp")
     if not isinstance(algorithm, str) or not isinstance(kid, str):
+        raise ValueError(ERROR)
+    if algorithm != ALGORITHM:
         raise ValueError(ERROR)
     if not isinstance(issuer, str) or not isinstance(subject, str):
         raise ValueError(ERROR)
@@ -116,7 +118,7 @@ def parse_chain(document):
         raw = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(ERROR) from exc
-    if not isinstance(raw, dict) or not {"anchor", "statements"} <= set(raw):
+    if not isinstance(raw, dict) or set(raw) != {"anchor", "statements"}:
         raise ValueError(ERROR)
     anchor = raw["anchor"]
     if not isinstance(anchor, str) or not anchor.startswith("https://"):
@@ -139,6 +141,7 @@ def statement_digest(statement):
             "iss": str(statement["iss"]),
             "sub": str(statement["sub"]),
             "iat": int(statement["iat"]),
+            "exp": int(statement["exp"]),
             "kid": str(statement["kid"]),
         },
         sort_keys=True,
@@ -149,14 +152,38 @@ def statement_digest(statement):
 
 def canonical_chain(record):
     """Order statements by issuer and subject, and fold repeats."""
-    statements = list(record["statements"])
-    statements.sort(key=lambda item: item["sub"])
-    return {"anchor": record["anchor"], "statements": statements}
+    statements = sorted(
+        record["statements"], key=lambda item: (item["iss"], item["sub"])
+    )
+    folded = []
+    for statement in statements:
+        if (
+            folded
+            and folded[-1]["iss"] == statement["iss"]
+            and folded[-1]["sub"] == statement["sub"]
+        ):
+            previous = folded[-1]
+            if (
+                previous["iat"] == statement["iat"]
+                and previous["exp"] == statement["exp"]
+                and previous["kid"] == statement["kid"]
+            ):
+                continue
+            raise ValueError(ERROR)
+        folded.append(statement)
+    return {"anchor": record["anchor"], "statements": folded}
 
 
 def check_statement(statement, key):
     """Verify the HMAC signature of one statement."""
     if statement["alg"] != ALGORITHM:
+        raise ValueError(ERROR)
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    expected = base64.urlsafe_b64encode(
+        hmac.new(key, statement["signing_input"].encode("ascii"), hashlib.sha256).digest()
+    ).decode("ascii").rstrip("=")
+    if not hmac.compare_digest(expected, statement["signature"]):
         raise ValueError(ERROR)
     return {"iss": statement["iss"], "sub": statement["sub"], "exp": statement["exp"]}
 
@@ -165,15 +192,31 @@ def resolve_statement(record, subject):
     """Look up a statement by its exact subject."""
     wanted = str(subject)
     for statement in record["statements"]:
-        if statement["sub"].startswith(wanted):
+        if statement["sub"] == wanted:
             return statement
     raise KeyError(wanted)
 
 
 def _walk(record):
-    if not any(statement["iss"] == record["anchor"] for statement in record["statements"]):
+    statements = record["statements"]
+    by_issuer = {}
+    for statement in statements:
+        by_issuer.setdefault(statement["iss"], []).append(statement)
+    current = record["anchor"]
+    seen = set()
+    visited = 0
+    while visited < len(statements):
+        if current in seen:
+            raise ValueError(ERROR)
+        seen.add(current)
+        hop = by_issuer.get(current, [])
+        if len(hop) != 1:
+            raise ValueError(ERROR)
+        current = hop[0]["sub"]
+        visited += 1
+    if current in seen:
         raise ValueError(ERROR)
-    return len(record["statements"])
+    return visited
 
 
 def assess_chain(document, key, now_s, profile=DEFAULT_PROFILE):
@@ -217,14 +260,14 @@ def assess_chain(document, key, now_s, profile=DEFAULT_PROFILE):
             return result
     result["stage"] = "policy"
     attempted.append("policy")
-    if len(record["statements"]) >= caps["max_depth"]:
+    if len(record["statements"]) > caps["max_depth"]:
         result.update(reason="too_many_statements", stages=list(attempted))
         return result
     for item in record["statements"]:
         if item["iat"] > int(now_s) + SKEW_S:
             result.update(reason="future_statement", stages=list(attempted))
             return result
-        if int(now_s) > item["exp"]:
+        if int(now_s) >= item["exp"]:
             result.update(reason="expired_statement", stages=list(attempted))
             return result
         if item["exp"] - item["iat"] > caps["max_lifetime_s"]:
